@@ -45,11 +45,11 @@ export const NumericKeypadPad: React.FC<NumericKeypadPadProps> = ({
 
   if (layout === 'posHorizontal') {
     const rowBtnHeight = fillHeight ? 'h-10 lg:h-full lg:min-h-[34px]' : 'h-10';
-    const hBtn = `${rowBtnHeight} rounded-lg border font-mono flex items-center justify-center select-none transition-all duration-100 cursor-pointer`;
-    const hDigit = `${hBtn} border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800 text-base font-bold text-[#102D55] dark:text-slate-100 hover:bg-blue-50 dark:hover:bg-slate-700 hover:border-[#174A83]/50 dark:hover:border-sky-400/50 active:scale-[0.96] tabular-nums`;
-    const hClear = `${hBtn} border-red-200 dark:border-red-500/40 bg-red-50 dark:bg-red-950/40 px-3 text-sm font-bold text-red-600 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 active:scale-[0.96]`;
-    const hBackspace = `${hBtn} border-[#102D55] bg-[#102D55] px-3 text-white hover:bg-[#174A83] active:scale-[0.96]`;
-    const hValide = `${hBtn} font-sans border-[#00875A] bg-[#00875A] px-3.5 text-xs font-bold tracking-wide text-white hover:bg-[#059669] active:scale-[0.96] whitespace-nowrap`;
+    const hBtn = `${rowBtnHeight} rounded-lg border font-mono flex items-center justify-center select-none transition-all duration-100 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#174A83]`;
+    const hDigit = `${hBtn} border-[#D8E3F1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[15px] font-bold text-[#102D55] dark:text-slate-100 shadow-2xs hover:bg-[#EAF2FC] dark:hover:bg-slate-700 hover:border-[#174A83]/45 dark:hover:border-sky-400/50 active:scale-[0.96] tabular-nums`;
+    const hClear = `${hBtn} border-red-200 dark:border-red-500/40 bg-red-50/90 dark:bg-red-950/40 min-w-[38px] @[480px]:min-w-[42px] px-2.5 text-sm font-bold text-[#DC2626] dark:text-red-300 shadow-2xs hover:bg-red-100 hover:border-red-300 dark:hover:bg-red-900/50 active:scale-[0.96]`;
+    const hBackspace = `${hBtn} border-[#D8E3F1] dark:border-slate-600 bg-[#EAF2FC] dark:bg-slate-700/80 min-w-[40px] @[480px]:min-w-[46px] px-2.5 text-[#102D55] dark:text-slate-100 shadow-2xs hover:bg-[#D8E7FA] hover:border-[#93B4DC] dark:hover:bg-slate-700 active:scale-[0.96]`;
+    const hValide = `${hBtn} font-sans border-[#00875A] bg-[#00875A] min-w-[78px] @[480px]:min-w-[92px] px-3 text-xs font-bold tracking-wide text-white shadow-2xs hover:bg-[#059669] hover:border-[#059669] active:scale-[0.97] gap-1.5 whitespace-nowrap`;
 
     return (
       <div
@@ -77,17 +77,17 @@ export const NumericKeypadPad: React.FC<NumericKeypadPadProps> = ({
 
         <div className={`flex flex-wrap @[430px]:flex-nowrap items-stretch gap-1.5 ${fillHeight ? 'lg:h-full' : ''}`}>
           {modeSwitcher && (
-            <div className={`flex-1 min-w-[160px] ${fillHeight ? 'lg:h-full' : ''}`}>
+            <div className={`flex-1 min-w-[152px] ${fillHeight ? 'lg:h-full' : ''}`}>
               {modeSwitcher}
             </div>
           )}
-          <div dir="ltr" className={`flex items-stretch gap-1.5 shrink-0 ms-auto ${fillHeight ? 'lg:h-full' : ''}`}>
+          <div dir="ltr" className={`flex items-stretch gap-1 @[480px]:gap-1.5 shrink-0 ms-auto ${fillHeight ? 'lg:h-full' : ''}`}>
             <button
               type="button"
               tabIndex={-1}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => onKeyPress('00')}
-              className={`${hDigit} px-2.5 text-sm`}
+              className={`${hDigit} min-w-[38px] @[480px]:min-w-[42px] px-2 text-sm`}
             >
               00
             </button>
@@ -98,14 +98,18 @@ export const NumericKeypadPad: React.FC<NumericKeypadPadProps> = ({
               title={!allowDecimal ? decimalTitle : undefined}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => onKeyPress('.')}
-              className={`${hBtn} px-3 text-base font-bold ${
+              className={`${hBtn} min-w-[36px] @[480px]:min-w-[40px] px-2 text-lg font-extrabold leading-none ${
                 allowDecimal
-                  ? 'border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800 text-[#102D55] dark:text-slate-100 hover:bg-blue-50 dark:hover:bg-slate-700 hover:border-[#174A83]/50 active:scale-[0.96]'
+                  ? 'border-[#D8E3F1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#102D55] dark:text-slate-100 shadow-2xs hover:bg-[#EAF2FC] dark:hover:bg-slate-700 hover:border-[#174A83]/45 active:scale-[0.96]'
                   : 'border-slate-200 dark:border-slate-700/60 bg-slate-100 dark:bg-slate-900/50 text-slate-400 cursor-not-allowed opacity-60'
               }`}
             >
               .
             </button>
+            <span
+              aria-hidden="true"
+              className="hidden @[460px]:block w-px self-stretch my-1.5 bg-slate-200 dark:bg-slate-700/80"
+            />
             <button
               type="button"
               tabIndex={-1}
@@ -125,18 +129,19 @@ export const NumericKeypadPad: React.FC<NumericKeypadPadProps> = ({
               onClick={() => onKeyPress('BACKSPACE')}
               className={hBackspace}
             >
-              <Delete className="h-4 w-4 stroke-[2.5]" />
+              <Delete className="h-4 w-4 stroke-[2.25]" />
             </button>
             <button
               type="button"
               tabIndex={-1}
-              title={doneLabel || 'VALIDE'}
-              aria-label={doneLabel || 'VALIDE'}
+              title={doneLabel || 'Valider'}
+              aria-label={doneLabel || 'Valider'}
               onMouseDown={(e) => e.preventDefault()}
               onClick={onDone}
               className={hValide}
             >
-              VALIDE
+              <Check className="h-3.5 w-3.5 shrink-0 stroke-[2.5]" />
+              <span>{doneLabel || 'Valider'}</span>
             </button>
           </div>
         </div>

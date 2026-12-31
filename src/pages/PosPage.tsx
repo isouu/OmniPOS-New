@@ -7,7 +7,6 @@ import {
   Banknote,
   Calculator,
   Calendar,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -36,11 +35,13 @@ import {
 } from 'lucide-react';
 import type { NavPage } from '../components/Layout';
 import { NumericKeypadPad } from '../components/NumericKeypad';
+import { PosCategoryFilterBar, type PosCategoryFilterItem } from '../components/PosCategoryFilterBar';
 import { ThermalReceiptModal } from '../components/ThermalReceiptModal';
 import { useApp } from '../context/AppContext';
 import { useRealtimeEvent } from '../hooks/useRealtimeEvent';
 import { apiRequest } from '../services/api';
 import type {
+  Category,
   LoyaltyCustomer,
   LoyaltyReward,
   LoyaltySettingsPayload,
@@ -187,7 +188,7 @@ const CartQtyField: React.FC<{
         onChangeDraft(sanitizeTypedNumericValue(e.target.value, { allowDecimal, allowNegative: false }));
       }}
       onBlur={onCommitDraft}
-      className={`w-11 xl:w-12 h-9 rounded-lg border py-0.5 text-center font-mono text-base font-extrabold text-[#102D55] tabular-nums focus:outline-none transition-colors ${
+      className={`w-9 xl:w-12 h-8 xl:h-9 rounded-lg border py-0.5 text-center font-mono text-xs xl:text-base font-extrabold text-[#102D55] tabular-nums focus:outline-none transition-colors ${
         isSelected
           ? 'border-[#174A83] bg-white ring-2 ring-[#174A83]/25 dark:border-sky-400 dark:ring-sky-400/30'
           : 'border-[#D8E3F1] bg-white'
@@ -195,6 +196,10 @@ const CartQtyField: React.FC<{
     />
   );
 };
+
+// Shared column definition so the sticky header and every product row stay pixel-aligned in RTL and LTR
+const CART_GRID_CLASS =
+  'grid grid-cols-[minmax(0,1fr)_88px_80px_90px_36px] xl:grid-cols-[minmax(0,1fr)_124px_96px_112px_40px] gap-1.5 xl:gap-2.5 px-2.5 xl:px-3.5 items-center';
 
 export const PosPage: React.FC<{
   onNavigate: (page: NavPage) => void;
@@ -209,7 +214,9 @@ export const PosPage: React.FC<{
   const catalogPrefsStorageKey = useMemo(() => getPosCatalogPrefsStorageKey(user?.id), [user?.id]);
   const layoutStorageKey = useMemo(() => getPosLayoutStorageKey(user?.id), [user?.id]);
 
+  const canViewCategories = hasPerm('products.view');
   const [products, setProducts] = useState<Product[]>([]);
+  const [dbCategories, setDbCategories] = useState<Category[]>([]);
   const [productsLoaded, setProductsLoaded] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [cart, setCart] = useState<CartLine[]>(() =>
@@ -228,8 +235,6 @@ export const PosPage: React.FC<{
   const [selectedCategories, setSelectedCategories] = useState<string[]>(
     () => loadPosCatalogPrefs(getPosCatalogPrefsStorageKey(user?.id)).selectedCategories
   );
-  const [categoryDropdownOpen, setCategoryDropdownOpen] = useState(false);
-  const [categorySearch, setCategorySearch] = useState('');
   const [sortMode, setSortMode] = useState<SortMode>(
     () => loadPosCatalogPrefs(getPosCatalogPrefsStorageKey(user?.id)).sortMode
   );
@@ -258,7 +263,6 @@ export const PosPage: React.FC<{
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const qtyInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
-  const categoryDropdownRef = useRef<HTMLDivElement>(null);
   const workspaceContainerRef = useRef<HTMLDivElement>(null);
   const keypadContainerRef = useRef<HTMLDivElement>(null);
   const scanBufferRef = useRef<{ text: string; lastTs: number }>({ text: '', lastTs: 0 });
@@ -382,17 +386,6 @@ export const PosPage: React.FC<{
   }, [draggingAxis, lang]);
 
   useEffect(() => {
-    if (!categoryDropdownOpen) return;
-    const handleOutsideClick = (event: MouseEvent) => {
-      if (event.target instanceof Node && !categoryDropdownRef.current?.contains(event.target)) {
-        setCategoryDropdownOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handleOutsideClick);
-    return () => document.removeEventListener('mousedown', handleOutsideClick);
-  }, [categoryDropdownOpen]);
-
-  useEffect(() => {
     const previousCart = previousCartRef.current;
     const hasNewRow = cart.some((line) => !previousCart.some((previous) => previous.key === line.key));
     const shouldScroll = shouldScrollInvoiceRef.current || hasNewRow;
@@ -433,16 +426,22 @@ export const PosPage: React.FC<{
   const loadProducts = useCallback(async () => {
     const reqId = ++productsReqSeqRef.current;
     try {
-      const list = await apiRequest<Product[]>('/products?active=true');
+      const [list, cats] = await Promise.all([
+        apiRequest<Product[]>('/products?active=true'),
+        canViewCategories
+          ? apiRequest<Category[]>('/categories').catch(() => [] as Category[])
+          : Promise.resolve([] as Category[]),
+      ]);
       if (!mountedRef.current || reqId !== productsReqSeqRef.current) return;
       setProducts(list);
+      setDbCategories(cats);
       setProductsLoaded(true);
       setCart((prev) => reconcileCartWithProducts(prev, list));
     } catch (err) {
       if (!mountedRef.current || reqId !== productsReqSeqRef.current) return;
       notify('error', err instanceof Error ? err.message : 'Failed to load products');
     }
-  }, [notify]);
+  }, [canViewCategories, notify]);
 
   useEffect(() => {
     void loadProducts();
@@ -530,14 +529,60 @@ export const PosPage: React.FC<{
     [products]
   );
 
+  const categoryFilterItems = useMemo<PosCategoryFilterItem[]>(() => {
+    const countByKey = new Map<string, number>();
+    const groupByKey = new Map<string, (typeof productGroups)[number]>();
+    for (const group of productGroups) {
+      countByKey.set(group.categoryKey, group.products.length);
+      groupByKey.set(group.categoryKey, group);
+    }
+
+    const items: PosCategoryFilterItem[] = [];
+    const seen = new Set<string>();
+    const locale = lang === 'ar' ? 'ar' : 'fr';
+
+    for (const cat of dbCategories) {
+      const key = String(cat.id);
+      seen.add(key);
+      const rawName = lang === 'ar' ? cat.name_ar || cat.name_fr : cat.name_fr || cat.name_ar;
+      items.push({
+        key,
+        name: rawName?.trim() || t.pos.uncategorized,
+        count: countByKey.get(key) ?? 0,
+      });
+    }
+
+    for (const group of productGroups) {
+      if (group.categoryKey === 'uncategorized' || seen.has(group.categoryKey)) continue;
+      seen.add(group.categoryKey);
+      items.push({
+        key: group.categoryKey,
+        name: group.categoryName,
+        count: group.products.length,
+      });
+    }
+
+    items.sort((a, b) => a.name.localeCompare(b.name, locale));
+
+    const uncategorizedGroup = groupByKey.get('uncategorized');
+    if (uncategorizedGroup) {
+      items.push({
+        key: 'uncategorized',
+        name: uncategorizedGroup.categoryName,
+        count: uncategorizedGroup.products.length,
+      });
+    }
+
+    return items;
+  }, [dbCategories, lang, productGroups, t.pos.uncategorized]);
+
   useEffect(() => {
     if (!productsLoaded) return;
     setSelectedCategories((current) => {
       if (current.length === 0) return current;
-      const valid = current.filter(
-        (key) => key === 'favorites' || productGroups.some((group) => group.categoryKey === key)
-      );
-      if (productGroups.length > 0 && valid.length === productGroups.length + 1) {
+      const validKeys = new Set(categoryFilterItems.map((item) => item.key));
+      const valid = current.filter((key) => key === 'favorites' || validKeys.has(key));
+      if (categoryFilterItems.length > 0 && valid.length === categoryFilterItems.length + 1) {
         return [];
       }
       if (
@@ -548,28 +593,26 @@ export const PosPage: React.FC<{
       }
       return valid;
     });
-  }, [productGroups, productsLoaded]);
+  }, [categoryFilterItems, productsLoaded]);
 
-  const showFavoritesOption = useMemo(() => {
-    const query = categorySearch.trim().toLowerCase();
-    return !query || t.prod.favorites.toLowerCase().includes(query);
-  }, [categorySearch, t.prod.favorites]);
+  const handleToggleCategory = useCallback(
+    (categoryKey: string) => {
+      setSelectedCategories((current) => {
+        const next = current.includes(categoryKey)
+          ? current.filter((key) => key !== categoryKey)
+          : [...current, categoryKey];
+        return categoryFilterItems.length > 0 && next.length === categoryFilterItems.length + 1
+          ? []
+          : next;
+      });
+    },
+    [categoryFilterItems.length]
+  );
 
-  const filteredCategoryGroups = useMemo(() => {
-    const query = categorySearch.trim().toLowerCase();
-    return query
-      ? productGroups.filter((group) => group.categoryName.toLowerCase().includes(query))
-      : productGroups;
-  }, [categorySearch, productGroups]);
-
-  const selectedCategoryLabel = selectedCategories.length
-    ? [
-        ...(selectedCategories.includes('favorites') ? [t.prod.favorites] : []),
-        ...productGroups
-          .filter((group) => selectedCategories.includes(group.categoryKey))
-          .map((group) => group.categoryName),
-      ].join(', ')
-    : t.all;
+  const totalCatalogProductsCount = useMemo(
+    () => productGroups.reduce((sum, group) => sum + group.products.length, 0),
+    [productGroups]
+  );
 
   const displayedCategoryProducts = useMemo(() => {
     let baseList: Product[];
@@ -1036,17 +1079,20 @@ export const PosPage: React.FC<{
     }
   }, [loyaltyLookupLoading, loyaltyQuery, notify, t.loyalty.posInactiveWarning, t.loyalty.posNotFound]);
 
-  const invoiceDateLabel = useMemo(
-    () =>
-      new Intl.DateTimeFormat(lang === 'ar' ? 'ar-DZ' : 'fr-FR', {
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-      }).format(new Date()),
-    [lang]
-  );
+  const invoiceDateLabel = useMemo(() => {
+    const d = new Date(nowTick);
+    const datePart = new Intl.DateTimeFormat('fr-FR', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    }).format(d);
+    const timePart = new Intl.DateTimeFormat('fr-FR', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(d);
+    return `${datePart} · ${timePart}`;
+  }, [nowTick]);
 
   const executeSale = useCallback(
     async (withPrint: boolean, customReceivedCents?: number, hideChangeDetails = false) => {
@@ -1467,7 +1513,7 @@ export const PosPage: React.FC<{
               ref={keypadContainerRef}
               data-tour="pos-keypad"
               onMouseDown={(e) => e.preventDefault()}
-              className={`shrink-0 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#162032] p-2 shadow-xs overflow-hidden ${getKeypadHeightClass(
+              className={`shrink-0 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/60 dark:bg-[#162032] p-2 shadow-xs overflow-hidden ${getKeypadHeightClass(
                 posLayout.keypadHeightPx
               )} ${mobileTab === 'products' ? 'hidden lg:block' : 'block'}`}
             >
@@ -1489,15 +1535,15 @@ export const PosPage: React.FC<{
                 onKeyPress={handlePosKeypadPress}
                 onDone={handlePosKeypadDone}
                 modeSwitcher={
-                  <div className="h-10 lg:h-full lg:min-h-[34px] grid grid-cols-2 rounded-lg bg-slate-100 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 p-0.5 text-xs">
+                  <div className="h-10 lg:h-full lg:min-h-[34px] grid grid-cols-2 gap-0.5 rounded-lg bg-slate-200/75 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 p-0.5 text-xs">
                     <button
                       type="button"
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={focusBarcodeInput}
-                      className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 font-semibold transition-all cursor-pointer whitespace-nowrap min-w-0 ${
                         effectiveKeypadTarget.type === 'barcode'
                           ? 'bg-[#102D55] text-white shadow-2xs'
-                          : 'text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
+                          : 'text-slate-700 dark:text-slate-300 hover:bg-white/90 dark:hover:bg-slate-800'
                       }`}
                     >
                       <Barcode className="h-3.5 w-3.5 shrink-0" />
@@ -1520,10 +1566,10 @@ export const PosPage: React.FC<{
                         setKeypadTarget({ type: 'qty', key: fallbackLine.key });
                         focusQtyInput(fallbackLine.key, !alreadyFocused);
                       }}
-                      className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 font-semibold transition-colors disabled:opacity-40 cursor-pointer whitespace-nowrap ${
+                      className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 font-semibold transition-all disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap min-w-0 ${
                         effectiveKeypadTarget.type === 'qty'
                           ? 'bg-[#102D55] text-white shadow-2xs'
-                          : 'text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
+                          : 'text-slate-700 dark:text-slate-300 hover:bg-white/90 dark:hover:bg-slate-800'
                       }`}
                     >
                       <Hash className="h-3.5 w-3.5 shrink-0" />
@@ -1584,115 +1630,21 @@ export const PosPage: React.FC<{
 
             {/* Part B (Underneath): Framed Products & Categories Section */}
             <div className={`flex-1 min-h-[360px] lg:min-h-0 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#162032] p-2 shadow-xs flex-col gap-2 overflow-hidden ${mobileTab === 'calculator' ? 'hidden lg:flex' : 'flex'}`}>
-              {/* Searchable Multi-Select Category Filter */}
-              <div ref={categoryDropdownRef} className="relative z-20 shrink-0">
-                <button
-                  type="button"
-                  aria-haspopup="listbox"
-                  aria-expanded={categoryDropdownOpen}
-                  onClick={() => setCategoryDropdownOpen((open) => !open)}
-                  className="flex h-10 w-full items-center justify-between gap-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/70 px-3 text-start text-sm font-semibold text-slate-900 dark:text-slate-100 transition-colors hover:border-[#174A83]/60 dark:hover:border-sky-400/60 focus:outline-none focus:ring-2 focus:ring-[#174A83]/20"
-                >
-                  <span className="min-w-0 truncate">{selectedCategoryLabel}</span>
-                  <span className="flex shrink-0 items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                    <span className="font-mono tabular-nums font-semibold">
-                      {selectedCategories.length || productGroups.length + 1}
-                    </span>
-                    <ChevronDown
-                      className={`h-4 w-4 transition-transform ${categoryDropdownOpen ? 'rotate-180' : ''}`}
-                    />
-                  </span>
-                </button>
-
-                {categoryDropdownOpen && (
-                  <div className="absolute inset-x-0 top-full mt-1 overflow-hidden rounded-xl border border-[#D8E3F1] bg-white shadow-lg">
-                    <div className="border-b border-[#D8E3F1] p-2">
-                      <div className="relative">
-                        <Search className="pointer-events-none absolute start-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                        <input
-                          type="search"
-                          value={categorySearch}
-                          onChange={(event) => setCategorySearch(event.target.value)}
-                          placeholder={t.searchPlaceholder}
-                          aria-label={t.searchPlaceholder}
-                          className="h-9 w-full rounded-lg border border-[#D8E3F1] bg-[#F8FAFD] ps-8 pe-3 text-sm text-[#102D55] outline-none placeholder:text-slate-400 focus:border-[#174A83]"
-                        />
-                      </div>
-                    </div>
-                    <div className="max-h-64 overflow-y-auto p-1.5">
-                      <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-sm font-semibold text-[#102D55] hover:bg-[#EAF2FC]">
-                        <span className="flex min-w-0 items-center gap-2.5">
-                          <input
-                            type="checkbox"
-                            checked={selectedCategories.length === 0}
-                            onChange={() => setSelectedCategories([])}
-                            className="h-4 w-4 accent-[#174A83]"
-                          />
-                          <span className="truncate">{t.all}</span>
-                        </span>
-                        <span className="font-mono text-xs tabular-nums text-[#174A83]">
-                          {productGroups.reduce((sum, group) => sum + group.products.length, 0)}
-                        </span>
-                      </label>
-                      {showFavoritesOption && (
-                        <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-sm font-semibold text-amber-800 hover:bg-amber-50">
-                          <span className="flex min-w-0 items-center gap-2.5">
-                            <input
-                              type="checkbox"
-                              checked={selectedCategories.includes('favorites')}
-                              onChange={() =>
-                                setSelectedCategories((current) => {
-                                  const next = current.includes('favorites')
-                                    ? current.filter((key) => key !== 'favorites')
-                                    : [...current, 'favorites'];
-                                  return next.length === productGroups.length + 1 ? [] : next;
-                                })
-                              }
-                              className="h-4 w-4 accent-amber-500"
-                            />
-                            <Star className="h-3.5 w-3.5 text-amber-500 fill-amber-400 shrink-0" />
-                            <span className="truncate">{t.prod.favorites}</span>
-                          </span>
-                          <span className="font-mono text-xs tabular-nums text-amber-700">
-                            {favoriteProducts.length}
-                          </span>
-                        </label>
-                      )}
-                      {filteredCategoryGroups.map((group) => (
-                        <label
-                          key={group.categoryKey}
-                          className="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-sm text-[#102D55] hover:bg-[#EAF2FC]"
-                        >
-                          <span className="flex min-w-0 items-center gap-2.5">
-                            <input
-                              type="checkbox"
-                              checked={selectedCategories.includes(group.categoryKey)}
-                              onChange={() =>
-                                setSelectedCategories((current) => {
-                                  const next = current.includes(group.categoryKey)
-                                    ? current.filter((key) => key !== group.categoryKey)
-                                    : [...current, group.categoryKey];
-                                  return next.length === productGroups.length + 1 ? [] : next;
-                                })
-                              }
-                              className="h-4 w-4 accent-[#174A83]"
-                            />
-                            <span className="truncate">{group.categoryName}</span>
-                          </span>
-                          <span className="font-mono text-xs tabular-nums text-[#174A83]">
-                            {group.products.length}
-                          </span>
-                        </label>
-                      ))}
-                      {!showFavoritesOption && filteredCategoryGroups.length === 0 && (
-                        <p className="px-3 py-4 text-center text-xs text-slate-500">
-                          {t.noData}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
+              {/* Horizontal Scrollable Category Filter Bar */}
+              <PosCategoryFilterBar
+                categories={categoryFilterItems}
+                selectedCategories={selectedCategories}
+                totalProductsCount={totalCatalogProductsCount}
+                favoritesCount={favoriteProducts.length}
+                allLabel={lang === 'fr' ? 'Tout' : t.all}
+                favoritesLabel={t.prod.favorites}
+                ariaLabel={t.pos.allCategories}
+                scrollPrevLabel={lang === 'ar' ? 'التمرير للبداية' : 'Défiler vers la gauche'}
+                scrollNextLabel={lang === 'ar' ? 'التمرير للنهاية' : 'Défiler vers la droite'}
+                isRtl={lang === 'ar'}
+                onSelectAll={() => setSelectedCategories([])}
+                onToggleCategory={handleToggleCategory}
+              />
 
               {/* Product Cards Grid */}
               <div
@@ -1795,62 +1747,59 @@ export const PosPage: React.FC<{
                         const discPrice = discActive && disc
                           ? computeDiscountedUnitPriceCents(p.unit_selling_price_cents, disc).discountedUnitPriceCents
                           : p.unit_selling_price_cents;
-                        const remPromo = discActive && disc && disc.max_quantity && disc.max_quantity > 0
-                          ? Math.max(0, Math.round((disc.max_quantity - disc.used_quantity) * 1000) / 1000)
-                          : null;
+                        const isOutOfStock = p.stock_qty <= 0;
+                        const isLowStock = !isOutOfStock && p.stock_qty <= (p.min_stock_qty ?? 0);
                         return (
                         <button
                           key={p.id}
                           type="button"
                           title={`${t.pos.stockAvail}: ${formatQty(p.stock_qty)}`}
-                          disabled={!allowNegative && p.stock_qty <= 0}
+                          disabled={!allowNegative && isOutOfStock}
                           onClick={() => addToCart(p, false)}
                           className="min-h-[108px] rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#162032] p-3 flex flex-col justify-between text-start hover:border-[#174A83]/70 dark:hover:border-sky-400/60 hover:bg-blue-50/40 dark:hover:bg-slate-800/90 hover:shadow-xs disabled:opacity-40 transition-all active:scale-[0.985]"
                         >
-                          <div className="min-w-0">
-                            <div className="flex items-start justify-between gap-1.5 text-[13px] font-bold text-slate-900 dark:text-slate-100 leading-snug">
-                              <span className="line-clamp-2">
-                                {lang === 'ar' ? p.name_ar || p.name_fr : p.name_fr || p.name_ar}
-                              </span>
-                              {Boolean(p.is_favorite) && (
-                                <Star className="h-3.5 w-3.5 text-amber-500 fill-amber-400 shrink-0 mt-0.5" />
-                              )}
-                            </div>
-                            <div className="mt-1 text-[10px] text-slate-500 truncate">
-                              {lang === 'ar'
-                                ? p.category_name_ar || p.category_name_fr || t.pos.uncategorized
-                                : p.category_name_fr || p.category_name_ar || t.pos.uncategorized}
-                              {(p.unit_barcode || p.pack_barcode || (p.extra_barcodes && p.extra_barcodes.length > 0)) && (
-                                <span className="font-mono">
-                                  {' · '}
-                                  {[p.unit_barcode, ...(p.extra_barcodes ?? []), p.pack_barcode]
-                                    .filter(Boolean)
-                                    .join(' · ')}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                          <div className="mt-2 font-mono tabular-nums">
-                            {discActive && disc ? (
-                              <div className="flex flex-col">
-                                <span className="text-[11px] font-semibold text-emerald-700">
-                                  {formatDiscountLabel(disc, currency)}
-                                  {remPromo !== null ? ` · ${formatQty(remPromo)} ${t.discounts.posPromoRemaining}` : ''}
-                                </span>
-                                <div className="flex items-baseline gap-1.5 flex-wrap">
-                                  <span className="text-base font-extrabold text-[#174A83]">
-                                    {formatDZD(discPrice, lang, currency)}
-                                  </span>
-                                  <span className="text-[11px] text-slate-400 line-through">
-                                    {formatDZD(p.unit_selling_price_cents, lang, currency)}
-                                  </span>
-                                </div>
-                              </div>
-                            ) : (
-                              <div className="text-base font-extrabold text-[#174A83]">
-                                {formatDZD(p.unit_selling_price_cents, lang, currency)}
-                              </div>
+                          {/* 1. Product name (max 2 lines, bold) + favorite star */}
+                          <div className="flex items-start justify-between gap-1.5 text-[13px] font-bold text-slate-900 dark:text-slate-100 leading-snug">
+                            <span className="line-clamp-2 min-w-0">
+                              {lang === 'ar' ? p.name_ar || p.name_fr : p.name_fr || p.name_ar}
+                            </span>
+                            {Boolean(p.is_favorite) && (
+                              <Star className="h-3.5 w-3.5 text-amber-500 fill-amber-400 shrink-0 mt-0.5" />
                             )}
+                          </div>
+
+                          <div className="mt-2.5 flex flex-col gap-1.5">
+                            {/* 2. Stock availability + optional promo badge */}
+                            <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                              <span
+                                className={`text-[11px] font-medium tabular-nums ${
+                                  isOutOfStock
+                                    ? 'text-[#DC2626] dark:text-red-300'
+                                    : isLowStock
+                                      ? 'text-amber-700 dark:text-amber-300'
+                                      : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                {t.pos.stockAvail}: {formatQty(p.stock_qty)}
+                              </span>
+                              {discActive && disc && (
+                                <span className="inline-flex items-center rounded-md bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-emerald-700 tabular-nums dark:bg-emerald-950/60 dark:border-emerald-500/35 dark:text-emerald-300">
+                                  {formatDiscountLabel(disc, currency)}
+                                </span>
+                              )}
+                            </div>
+
+                            {/* 3. Price (end/bottom aligned, bold, tabular-nums) */}
+                            <div className="flex items-baseline justify-end gap-1.5 flex-wrap font-mono tabular-nums text-end">
+                              {discActive && disc && (
+                                <span className="text-[11px] font-medium text-slate-400 line-through">
+                                  {formatDZD(p.unit_selling_price_cents, lang, currency)}
+                                </span>
+                              )}
+                              <span className="text-[15px] font-extrabold text-[#174A83] leading-none">
+                                {formatDZD(discPrice, lang, currency)}
+                              </span>
+                            </div>
                           </div>
                         </button>
                         );
@@ -1864,63 +1813,59 @@ export const PosPage: React.FC<{
                         const discPrice = discActive && disc
                           ? computeDiscountedUnitPriceCents(p.unit_selling_price_cents, disc).discountedUnitPriceCents
                           : p.unit_selling_price_cents;
-                        const remPromo = discActive && disc && disc.max_quantity && disc.max_quantity > 0
-                          ? Math.max(0, Math.round((disc.max_quantity - disc.used_quantity) * 1000) / 1000)
-                          : null;
+                        const isOutOfStock = p.stock_qty <= 0;
+                        const isLowStock = !isOutOfStock && p.stock_qty <= (p.min_stock_qty ?? 0);
                         return (
                         <button
                           key={p.id}
                           type="button"
                           title={`${t.pos.stockAvail}: ${formatQty(p.stock_qty)}`}
-                          disabled={!allowNegative && p.stock_qty <= 0}
+                          disabled={!allowNegative && isOutOfStock}
                           onClick={() => addToCart(p, false)}
                           className="rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#162032] px-3.5 py-2.5 flex items-center justify-between gap-3 text-start hover:border-[#174A83]/70 dark:hover:border-sky-400/60 hover:bg-blue-50/40 dark:hover:bg-slate-800/90 disabled:opacity-40 transition-all active:scale-[0.99]"
                         >
-                          <span className="min-w-0 flex-1">
-                            <span className="flex items-center gap-1.5 text-[13px] font-bold text-slate-900 dark:text-slate-100">
-                              <span className="truncate">
+                          <span className="min-w-0 flex-1 flex flex-col gap-1">
+                            {/* 1. Product name (max 2 lines, bold) + favorite star */}
+                            <span className="flex items-start gap-1.5 text-[13px] font-bold text-slate-900 dark:text-slate-100 leading-snug">
+                              <span className="line-clamp-2 min-w-0">
                                 {lang === 'ar' ? p.name_ar || p.name_fr : p.name_fr || p.name_ar}
                               </span>
                               {Boolean(p.is_favorite) && (
-                                <Star className="h-3.5 w-3.5 text-amber-500 fill-amber-400 shrink-0" />
+                                <Star className="h-3.5 w-3.5 text-amber-500 fill-amber-400 shrink-0 mt-0.5" />
                               )}
                             </span>
-                            <span className="block text-[10px] text-slate-500 truncate">
-                              {lang === 'ar'
-                                ? p.category_name_ar || p.category_name_fr || t.pos.uncategorized
-                                : p.category_name_fr || p.category_name_ar || t.pos.uncategorized}
-                              {(p.unit_barcode || p.pack_barcode || (p.extra_barcodes && p.extra_barcodes.length > 0)) && (
-                                <span className="font-mono">
-                                  {' · '}
-                                  {[p.unit_barcode, ...(p.extra_barcodes ?? []), p.pack_barcode]
-                                    .filter(Boolean)
-                                    .join(' · ')}
-                                </span>
-                              )}
+
+                            {/* 2. Stock availability + optional promo badge */}
+                            <span className="flex items-center gap-2 flex-wrap">
+                              <span
+                                className={`text-[11px] font-medium tabular-nums ${
+                                  isOutOfStock
+                                    ? 'text-[#DC2626] dark:text-red-300'
+                                    : isLowStock
+                                      ? 'text-amber-700 dark:text-amber-300'
+                                      : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                {t.pos.stockAvail}: {formatQty(p.stock_qty)}
+                              </span>
                               {discActive && disc && (
-                                <span className="font-semibold text-emerald-700">
-                                  {' · '}
+                                <span className="inline-flex items-center rounded-md bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-emerald-700 tabular-nums dark:bg-emerald-950/60 dark:border-emerald-500/35 dark:text-emerald-300">
                                   {formatDiscountLabel(disc, currency)}
-                                  {remPromo !== null ? ` (${formatQty(remPromo)} ${t.discounts.posPromoRemaining})` : ''}
                                 </span>
                               )}
                             </span>
                           </span>
-                          <span className="font-mono tabular-nums shrink-0 text-end">
-                            {discActive ? (
-                              <>
-                                <span className="block text-sm font-extrabold text-[#174A83]">
-                                  {formatDZD(discPrice, lang, currency)}
-                                </span>
-                                <span className="block text-[10px] text-slate-400 line-through">
-                                  {formatDZD(p.unit_selling_price_cents, lang, currency)}
-                                </span>
-                              </>
-                            ) : (
-                              <span className="text-sm font-extrabold text-[#174A83]">
+
+                          {/* 3. Price (end aligned, bold, tabular-nums) */}
+                          <span className="font-mono tabular-nums shrink-0 text-end self-end">
+                            {discActive && disc && (
+                              <span className="block text-[10px] font-medium text-slate-400 line-through">
                                 {formatDZD(p.unit_selling_price_cents, lang, currency)}
                               </span>
                             )}
+                            <span className="block text-sm font-extrabold text-[#174A83]">
+                              {formatDZD(discPrice, lang, currency)}
+                            </span>
                           </span>
                         </button>
                         );
@@ -1992,264 +1937,267 @@ export const PosPage: React.FC<{
             mobileTab === 'invoice' ? 'flex' : 'hidden lg:flex'
           }`}
         >
-          {/* Compact Invoice Header with Series Prefix & Date */}
-          <div className="shrink-0 px-4 py-2.5 border-b border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#162032] text-slate-900 dark:text-white flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="h-9 w-9 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center shrink-0">
-                <Receipt className="h-4.5 w-4.5 text-[#174A83] dark:text-sky-400" />
-              </div>
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <h2 className="text-base font-bold tracking-tight truncate">
-                    {t.pos.salesInvoice}
-                  </h2>
-                  <span className="font-mono text-xs font-semibold text-slate-500 dark:text-slate-400 tabular-nums">
-                    #{settings?.invoice_prefix || 'FAC'}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                  <Calendar className="h-3 w-3 shrink-0" />
-                  <span>{invoiceDateLabel}</span>
-                </div>
-              </div>
+          {/* Single-Line Compact Invoice Header Bar */}
+          <div
+            dir={lang === 'ar' ? 'rtl' : 'ltr'}
+            className="shrink-0 px-3 xl:px-3.5 py-2 border-b border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#162032] flex flex-nowrap items-center justify-between gap-2.5 overflow-x-auto no-scrollbar"
+          >
+            <div className="flex flex-nowrap items-center gap-2 shrink-0 whitespace-nowrap">
+              <h2 className="text-[13px] xl:text-sm font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
+                {t.pos.salesInvoice}
+              </h2>
+
+              <span
+                dir="ltr"
+                className="rounded-md bg-[#E6F2F0] px-2 py-0.5 font-mono text-[11px] font-bold text-[#0F766E] tabular-nums whitespace-nowrap shrink-0 dark:bg-teal-950/60 dark:text-teal-300"
+              >
+                #{settings?.invoice_prefix || 'FAC'}
+              </span>
+
+              <span
+                dir="ltr"
+                className="text-[11px] font-medium text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap shrink-0"
+              >
+                {invoiceDateLabel}
+              </span>
+
+              <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-800 tabular-nums whitespace-nowrap shrink-0 dark:bg-slate-800 dark:text-slate-200">
+                {cart.length} {t.pos.articlesCount}
+              </span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            <div className="flex flex-nowrap items-center gap-1.5 shrink-0 whitespace-nowrap">
               <button
                 type="button"
                 disabled={cart.length === 0 || submittingSale}
                 onClick={handleHoldInvoice}
                 title={t.pos.holdInvoiceShortcut}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-100 disabled:opacity-40 transition-colors cursor-pointer"
+                className="h-7 inline-flex items-center gap-1.5 rounded-md border border-[#FDBA74] bg-[#FFEDD5] px-2 text-[11px] font-semibold text-[#C2410C] hover:bg-[#FED7AA] disabled:opacity-40 disabled:cursor-not-allowed dark:border-orange-500/40 dark:bg-orange-950/50 dark:text-orange-300 dark:hover:bg-orange-900/50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
                 <PauseCircle className="h-3.5 w-3.5 shrink-0" />
-                <span>{t.pos.holdInvoiceShortcut}</span>
+                <kbd className="rounded bg-[#FFFFFF]/70 px-1 py-px font-mono text-[10px] font-bold leading-none text-[#C2410C] border border-[#C2410C]/20 dark:bg-orange-900/60 dark:border-orange-500/30 dark:text-orange-200">
+                  F6
+                </kbd>
+                <span>{lang === 'ar' ? 'تعليق' : 'Attente'}</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setShowQueueModal(true)}
                 title={`${t.pos.waitingQueue} [F7]`}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-bold transition-colors cursor-pointer ${
-                  heldInvoices.length > 0
-                    ? 'border-[#174A83] bg-[#EAF2FC] text-[#102D55] hover:bg-[#D8E7FA]'
-                    : 'border-[#B8CCE4] bg-white text-[#174A83] hover:bg-[#EAF2FC]'
-                }`}
+                className="h-7 inline-flex items-center gap-1.5 rounded-md bg-[#0F766E] px-2.5 text-[11px] font-semibold text-white hover:bg-[#0D625C] dark:bg-teal-600 dark:hover:bg-teal-500 transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
-                <Clock className="h-3.5 w-3.5 shrink-0" />
-                <span>{t.pos.waitingQueue}</span>
-                <span
-                  className={`rounded-md px-1.5 py-0.2 font-mono text-[11px] font-extrabold tabular-nums ${
-                    heldInvoices.length > 0
-                      ? 'bg-amber-500 text-white'
-                      : 'bg-slate-100 text-slate-600'
-                  }`}
-                >
-                  {heldInvoices.length}
-                </span>
+                <kbd className="rounded bg-white/20 px-1 py-px font-mono text-[10px] font-bold leading-none text-white">
+                  F7
+                </kbd>
+                <span>{lang === 'ar' ? 'الانتظار' : 'File'}</span>
+                {heldInvoices.length > 0 && (
+                  <span className="rounded-full bg-white/25 px-1.5 py-px font-mono text-[10px] font-bold leading-none text-white tabular-nums">
+                    {heldInvoices.length}
+                  </span>
+                )}
               </button>
-
-              {cart.length > 0 && (
-                <span className="rounded-lg bg-[#EAF2FC] px-2.5 py-1.5 font-mono text-xs font-bold text-[#102D55] tabular-nums">
-                  {cart.length} {t.pos.articlesCount}
-                </span>
-              )}
             </div>
           </div>
 
-          {/* Spacious Table Columns Header */}
-          <div className="shrink-0 bg-slate-50 dark:bg-slate-900/60 border-b border-slate-200 dark:border-slate-700/80 px-3 xl:px-4 py-2 grid grid-cols-[minmax(0,1.5fr)_96px_minmax(56px,0.7fr)_minmax(68px,0.8fr)_30px] xl:grid-cols-[minmax(0,2fr)_116px_minmax(74px,0.8fr)_minmax(88px,0.9fr)_36px] gap-2 xl:gap-2.5 text-[11px] xl:text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-            <span className="truncate">{t.pos.productCol}</span>
-            <span className="text-center">{t.qty}</span>
-            <span className="text-end truncate">{t.pos.unitPriceShort}</span>
-            <span className="text-end truncate">{t.pos.lineTotalShort}</span>
-            <span className="text-center truncate">{t.pos.deleteCol}</span>
-          </div>
-
-          {/* Maximum-Height Independently Scrollable Invoice Items Area */}
+          {/* Unified Scrollable Invoice Grid (identical grid tracks, padding, gap, and dir for header and rows) */}
           <div
             ref={invoiceItemsRef}
-            className="flex-1 min-h-0 overflow-y-auto px-2.5 divide-y divide-slate-100 dark:divide-slate-800 bg-white dark:bg-[#162032]"
+            dir={lang === 'ar' ? 'rtl' : 'ltr'}
+            className="flex-1 min-h-0 overflow-y-auto overflow-x-auto bg-white dark:bg-[#162032] flex flex-col"
           >
+            {/* Sticky Table Header */}
+            <div
+              className={`sticky top-0 z-10 shrink-0 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-700/80 py-2 text-[11px] xl:text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-300 ${CART_GRID_CLASS}`}
+            >
+              <span className="min-w-0 text-start truncate">{t.pos.productCol}</span>
+              <span className="text-center whitespace-nowrap">{t.qty}</span>
+              <span className="text-center whitespace-nowrap">{t.pos.unitPriceShort}</span>
+              <span className="text-center whitespace-nowrap">{t.pos.lineTotalShort}</span>
+              <span className="text-center whitespace-nowrap">{t.pos.deleteCol}</span>
+            </div>
+
             {cart.length === 0 ? (
-              <div className="h-full flex flex-col items-center justify-center text-center text-sm font-medium text-slate-400 px-6 gap-2.5">
+              <div className="flex-1 flex flex-col items-center justify-center text-center text-sm font-medium text-slate-400 px-6 gap-2.5">
                 <ShoppingCart className="h-11 w-11 text-slate-200 dark:text-slate-700" />
                 <span>{t.pos.cartEmpty}</span>
               </div>
             ) : (
-              cart.map((line) => {
-                const pricing = calculateEffectiveLinePricing(line.product, line.qty, nowTick, currency);
-                const isRowSelected =
-                  effectiveKeypadTarget.type === 'qty' && effectiveKeypadTarget.key === line.key;
-                const displayQty =
-                  qtyDraft && qtyDraft.key === line.key ? qtyDraft.value : String(line.qty);
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {cart.map((line) => {
+                  const pricing = calculateEffectiveLinePricing(line.product, line.qty, nowTick, currency);
+                  const isRowSelected =
+                    effectiveKeypadTarget.type === 'qty' && effectiveKeypadTarget.key === line.key;
+                  const displayQty =
+                    qtyDraft && qtyDraft.key === line.key ? qtyDraft.value : String(line.qty);
 
-                return (
-                  <div
-                    key={line.key}
-                    onClick={() => {
-                      if (qtyDraft?.key !== line.key) {
-                        commitSelectedQtyDraft();
-                      }
-                      setKeypadTarget({ type: 'qty', key: line.key });
-                      focusQtyInput(line.key, true);
-                    }}
-                    className={`min-h-[58px] py-2.5 px-2 grid grid-cols-[minmax(0,1.5fr)_96px_minmax(56px,0.7fr)_minmax(68px,0.8fr)_30px] xl:grid-cols-[minmax(0,2fr)_116px_minmax(74px,0.8fr)_minmax(88px,0.9fr)_36px] items-center gap-2 xl:gap-2.5 cursor-pointer transition-colors ${
-                      isRowSelected
-                        ? 'bg-blue-50/80 dark:bg-sky-950/40 ring-1 ring-inset ring-[#174A83]/35 dark:ring-sky-400/50 rounded-lg'
-                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="text-sm xl:text-[15px] font-bold text-slate-900 dark:text-slate-100 leading-snug line-clamp-2">
-                        {lang === 'ar' ? line.product.name_ar : line.product.name_fr}
-                      </div>
-                      {pricing.hasActiveDiscount && (
-                        <div className="mt-0.5 text-xs text-emerald-700 font-bold truncate tabular-nums">
-                          {pricing.discountLabel}
-                          {pricing.regularQty > 0
-                            ? ` · ${formatQty(pricing.discountedQty)} ${t.discounts.posPromoSplit} + ${formatQty(pricing.regularQty)} ${t.discounts.posRegularPrice}`
-                            : ` · -${formatDZD(pricing.discountAmountCents, lang, currency)}`}
+                  return (
+                    <div
+                      key={line.key}
+                      onClick={() => {
+                        if (qtyDraft?.key !== line.key) {
+                          commitSelectedQtyDraft();
+                        }
+                        setKeypadTarget({ type: 'qty', key: line.key });
+                        focusQtyInput(line.key, true);
+                      }}
+                      className={`min-h-[58px] py-2.5 cursor-pointer transition-colors ${CART_GRID_CLASS} ${
+                        isRowSelected
+                          ? 'bg-blue-50/80 dark:bg-sky-950/40 ring-1 ring-inset ring-[#174A83]/35 dark:ring-sky-400/50'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                      }`}
+                    >
+                      <div className="min-w-0 text-start">
+                        <div className="text-[13px] xl:text-[15px] font-bold text-slate-900 dark:text-slate-100 leading-snug line-clamp-2 break-words">
+                          {lang === 'ar' ? line.product.name_ar : line.product.name_fr}
                         </div>
-                      )}
-                      {!pricing.hasActiveDiscount && pricing.hasPackPricing && (
-                        <div className="mt-0.5 text-xs text-[#00875A] font-bold truncate tabular-nums">
-                          {pricing.packsCount} {t.pos.packBadge} (×{pricing.unitsPerPack})
-                          {pricing.remainderUnits > 0 && ` + ${formatQty(pricing.remainderUnits)}`}
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="flex items-center justify-center gap-1 xl:gap-1.5">
-                      <button
-                        type="button"
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          const nextQty = line.qty - (line.product.allow_decimal ? 0.5 : 1);
-                          setQtyDraft(null);
-                          if (nextQty > 0) {
-                            setKeypadTarget({ type: 'qty', key: line.key });
-                            updateLineQty(line.key, nextQty, { removeOnZero: true });
-                            focusQtyInput(line.key, false);
-                          } else {
-                            updateLineQty(line.key, nextQty, { removeOnZero: true });
-                          }
-                        }}
-                        className="h-9 w-7 xl:w-8 rounded-lg border border-[#D8E3F1] bg-white flex items-center justify-center text-[#102D55] hover:bg-[#EAF2FC] shrink-0"
-                      >
-                        <Minus className="h-4 w-4" />
-                      </button>
-                      <CartQtyField
-                        value={displayQty}
-                        allowDecimal={Boolean(line.product.allow_decimal)}
-                        isSelected={isRowSelected}
-                        inputRef={(el) => {
-                          if (el) {
-                            qtyInputRefs.current[line.key] = el;
-                          } else {
-                            delete qtyInputRefs.current[line.key];
-                          }
-                        }}
-                        onSelect={() => {
-                          pendingReplaceKeyRef.current = null;
-                          if (qtyDraft?.key !== line.key) {
-                            commitSelectedQtyDraft();
-                          }
-                          setKeypadTarget({ type: 'qty', key: line.key });
-                        }}
-                        onChangeDraft={(next) => {
-                          pendingReplaceKeyRef.current = null;
-                          setKeypadTarget({ type: 'qty', key: line.key });
-                          if (next === '' || next.endsWith('.')) {
-                            setQtyDraft({ key: line.key, value: next });
-                            return;
-                          }
-                          const parsed = Number.parseFloat(next);
-                          if (!Number.isNaN(parsed) && parsed > 0) {
-                            const ok = updateLineQty(line.key, parsed);
-                            setQtyDraft(ok ? { key: line.key, value: next } : null);
-                          } else {
-                            setQtyDraft({ key: line.key, value: next });
-                          }
-                        }}
-                        onCommitDraft={() => {
-                          pendingReplaceKeyRef.current = null;
-                          commitDraftForLine(line.key);
-                        }}
-                        onConfirmEnter={() => {
-                          commitDraftForLine(line.key);
-                          focusBarcodeInput();
-                        }}
-                        onCancelDraft={() => {
-                          setQtyDraft((prev) => (prev?.key === line.key ? null : prev));
-                          focusBarcodeInput();
-                        }}
-                      />
-                      <button
-                        type="button"
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setQtyDraft(null);
-                          setKeypadTarget({ type: 'qty', key: line.key });
-                          updateLineQty(
-                            line.key,
-                            line.qty + (line.product.allow_decimal ? 0.5 : 1)
-                          );
-                          focusQtyInput(line.key, false);
-                        }}
-                        className="h-9 w-7 xl:w-8 rounded-lg border border-[#D8E3F1] bg-white flex items-center justify-center text-[#102D55] hover:bg-[#EAF2FC] shrink-0"
-                      >
-                        <Plus className="h-4 w-4" />
-                      </button>
-                    </div>
-
-                    <div className="text-end font-mono tabular-nums truncate">
-                      {pricing.hasActiveDiscount ? (
-                        <>
-                          <div className="text-sm xl:text-base font-bold text-[#174A83]">
-                            {formatDZD(pricing.effectiveUnitPriceCents, lang, currency)}
+                        {pricing.hasActiveDiscount && (
+                          <div className="mt-0.5 text-xs text-emerald-700 font-bold truncate tabular-nums">
+                            {pricing.discountLabel}
+                            {pricing.regularQty > 0
+                              ? ` · ${formatQty(pricing.discountedQty)} ${t.discounts.posPromoSplit} + ${formatQty(pricing.regularQty)} ${t.discounts.posRegularPrice}`
+                              : ` · -${formatDZD(pricing.discountAmountCents, lang, currency)}`}
                           </div>
-                          <div className="text-[10px] text-slate-400 line-through">
+                        )}
+                        {!pricing.hasActiveDiscount && pricing.hasPackPricing && (
+                          <div className="mt-0.5 text-xs text-[#00875A] font-bold truncate tabular-nums">
+                            {pricing.packsCount} {t.pos.packBadge} (×{pricing.unitsPerPack})
+                            {pricing.remainderUnits > 0 && ` + ${formatQty(pricing.remainderUnits)}`}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center justify-center gap-0.5 xl:gap-1.5">
+                        <button
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const nextQty = line.qty - (line.product.allow_decimal ? 0.5 : 1);
+                            setQtyDraft(null);
+                            if (nextQty > 0) {
+                              setKeypadTarget({ type: 'qty', key: line.key });
+                              updateLineQty(line.key, nextQty, { removeOnZero: true });
+                              focusQtyInput(line.key, false);
+                            } else {
+                              updateLineQty(line.key, nextQty, { removeOnZero: true });
+                            }
+                          }}
+                          className="h-8 w-6 xl:h-9 xl:w-8 rounded-lg border border-[#D8E3F1] bg-white flex items-center justify-center text-[#102D55] hover:bg-[#EAF2FC] shrink-0"
+                        >
+                          <Minus className="h-3.5 w-3.5 xl:h-4 xl:w-4" />
+                        </button>
+                        <CartQtyField
+                          value={displayQty}
+                          allowDecimal={Boolean(line.product.allow_decimal)}
+                          isSelected={isRowSelected}
+                          inputRef={(el) => {
+                            if (el) {
+                              qtyInputRefs.current[line.key] = el;
+                            } else {
+                              delete qtyInputRefs.current[line.key];
+                            }
+                          }}
+                          onSelect={() => {
+                            pendingReplaceKeyRef.current = null;
+                            if (qtyDraft?.key !== line.key) {
+                              commitSelectedQtyDraft();
+                            }
+                            setKeypadTarget({ type: 'qty', key: line.key });
+                          }}
+                          onChangeDraft={(next) => {
+                            pendingReplaceKeyRef.current = null;
+                            setKeypadTarget({ type: 'qty', key: line.key });
+                            if (next === '' || next.endsWith('.')) {
+                              setQtyDraft({ key: line.key, value: next });
+                              return;
+                            }
+                            const parsed = Number.parseFloat(next);
+                            if (!Number.isNaN(parsed) && parsed > 0) {
+                              const ok = updateLineQty(line.key, parsed);
+                              setQtyDraft(ok ? { key: line.key, value: next } : null);
+                            } else {
+                              setQtyDraft({ key: line.key, value: next });
+                            }
+                          }}
+                          onCommitDraft={() => {
+                            pendingReplaceKeyRef.current = null;
+                            commitDraftForLine(line.key);
+                          }}
+                          onConfirmEnter={() => {
+                            commitDraftForLine(line.key);
+                            focusBarcodeInput();
+                          }}
+                          onCancelDraft={() => {
+                            setQtyDraft((prev) => (prev?.key === line.key ? null : prev));
+                            focusBarcodeInput();
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setQtyDraft(null);
+                            setKeypadTarget({ type: 'qty', key: line.key });
+                            updateLineQty(
+                              line.key,
+                              line.qty + (line.product.allow_decimal ? 0.5 : 1)
+                            );
+                            focusQtyInput(line.key, false);
+                          }}
+                          className="h-8 w-6 xl:h-9 xl:w-8 rounded-lg border border-[#D8E3F1] bg-white flex items-center justify-center text-[#102D55] hover:bg-[#EAF2FC] shrink-0"
+                        >
+                          <Plus className="h-3.5 w-3.5 xl:h-4 xl:w-4" />
+                        </button>
+                      </div>
+
+                      <div className="flex flex-col items-center justify-center text-center font-mono tabular-nums whitespace-nowrap">
+                        {pricing.hasActiveDiscount ? (
+                          <>
+                            <div className="text-xs xl:text-sm font-bold text-[#174A83]">
+                              {formatDZD(pricing.effectiveUnitPriceCents, lang, currency)}
+                            </div>
+                            <div className="text-[10px] text-slate-400 line-through">
+                              {formatDZD(pricing.unitPriceCents, lang, currency)}
+                            </div>
+                          </>
+                        ) : (
+                          <div className="text-xs xl:text-sm font-bold text-[#174A83]">
                             {formatDZD(pricing.unitPriceCents, lang, currency)}
                           </div>
-                        </>
-                      ) : (
-                        <div className="text-sm xl:text-base font-bold text-[#174A83]">
-                          {formatDZD(pricing.unitPriceCents, lang, currency)}
-                        </div>
-                      )}
-                    </div>
+                        )}
+                      </div>
 
-                    <div className="text-end font-mono text-base xl:text-lg font-black text-[#102D55] tabular-nums truncate">
-                      {formatDZD(pricing.lineTotalCents, lang, currency)}
-                    </div>
+                      <div className="flex items-center justify-center text-center font-mono text-[13px] xl:text-base font-black text-[#102D55] tabular-nums whitespace-nowrap">
+                        {formatDZD(pricing.lineTotalCents, lang, currency)}
+                      </div>
 
-                    <div className="flex items-center justify-center">
-                      <button
-                        type="button"
-                        aria-label={t.deleteBtn}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setQtyDraft((prev) => (prev?.key === line.key ? null : prev));
-                          setCart((prev) => prev.filter((l) => l.key !== line.key));
-                        }}
-                        className="h-9 w-9 rounded-lg flex items-center justify-center text-slate-400 hover:bg-red-50 hover:text-[#DC2626] shrink-0 transition-colors"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
+                      <div className="flex items-center justify-center">
+                        <button
+                          type="button"
+                          aria-label={t.deleteBtn}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setQtyDraft((prev) => (prev?.key === line.key ? null : prev));
+                            setCart((prev) => prev.filter((l) => l.key !== line.key));
+                          }}
+                          className="h-8 w-8 xl:h-9 xl:w-9 rounded-lg inline-flex items-center justify-center text-[#DC2626] hover:bg-[#FEF2F2] hover:text-red-700 dark:text-red-400 dark:hover:bg-red-950/40 dark:hover:text-red-300 transition-colors"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                );
-              })
+                  );
+                })}
+              </div>
             )}
           </div>
 
           {/* Sticky Compact Invoice Footer */}
           <div
             data-tour="pos-checkout-actions"
-            className="shrink-0 border-t border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#162032] px-4 py-3 space-y-2.5"
+            className="shrink-0 border-t border-slate-200 dark:border-slate-700/80 bg-[#F8FAFC] dark:bg-[#162032] px-4 py-3 space-y-2.5"
           >
             {/* Compact Loyalty Card & Points Panel */}
             {loyaltySettings?.loyalty_enabled !== false && (
@@ -2405,9 +2353,9 @@ export const PosPage: React.FC<{
               </div>
             )}
 
-            {/* Very Large, Prominent Green Grand Total Banner (Alone) */}
-            <div className="rounded-xl bg-gradient-to-r from-[#00875A] to-[#059669] px-5 py-3.5 flex items-center justify-between gap-3 text-white shadow-md shadow-emerald-900/15">
-              <span className="text-base xl:text-lg font-bold uppercase tracking-wider text-emerald-50">
+            {/* Clean High-Contrast Grand Total Banner */}
+            <div className="rounded-xl border border-[#102D55] dark:border-sky-400/35 bg-[#102D55] dark:bg-[#174A83] px-5 py-3 flex items-center justify-between gap-3">
+              <span className="text-sm xl:text-base font-bold uppercase tracking-wider text-sky-100 dark:text-sky-100">
                 {t.total}
               </span>
               <span className="font-mono text-3xl sm:text-4xl xl:text-[42px] font-black tracking-tight text-white tabular-nums leading-none">
@@ -2415,49 +2363,56 @@ export const PosPage: React.FC<{
               </span>
             </div>
 
-            {/* Exactly 3 Action Buttons Under the Total in One Horizontal Row with [F] Function Badges */}
-            <div className="grid grid-cols-3 gap-2">
-              {/* Button 1: Sell with Print [F9] */}
-              <button
-                type="button"
-                title={t.pos.sellWithPrint}
-                disabled={cart.length === 0 || !activeCashSession || submittingSale || Boolean(unregisteredBarcode)}
-                onClick={() => executeSale(true, payableTotalCents, false)}
-                className="h-11 inline-flex items-center justify-center gap-1.5 rounded-xl bg-violet-700 px-2.5 text-xs sm:text-[13px] font-bold text-white hover:bg-violet-800 active:scale-[0.985] disabled:opacity-45 transition-all shadow-xs whitespace-nowrap cursor-pointer"
-              >
-                <Printer className="h-4 w-4 shrink-0" />
-                <span className="truncate">{t.pos.sellWithPrintLabel}</span>
-                <span className="rounded bg-white/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white shrink-0">
-                  F9
-                </span>
-              </button>
+            {/* Action Buttons: Payment Group [F9 Primary, F8 Secondary] | Divider | Cancel [F4 Destructive] */}
+            <div className="flex items-center gap-2">
+              <div className="flex flex-[2] min-w-0 items-center gap-2">
+                {/* Button 1: Sell with Print [F9] — Primary */}
+                <button
+                  type="button"
+                  title={t.pos.sellWithPrint}
+                  disabled={cart.length === 0 || !activeCashSession || submittingSale || Boolean(unregisteredBarcode)}
+                  onClick={() => executeSale(true, payableTotalCents, false)}
+                  className="flex-1 min-w-0 h-11 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0F766E] border border-[#0F766E] px-2.5 text-xs sm:text-[13px] font-bold text-white hover:bg-[#0D625C] hover:border-[#0D625C] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F766E] active:scale-[0.985] disabled:opacity-45 disabled:cursor-not-allowed dark:bg-teal-600 dark:border-teal-500 dark:hover:bg-teal-500 dark:hover:border-teal-400 transition-all shadow-xs whitespace-nowrap cursor-pointer"
+                >
+                  <Printer className="h-4 w-4 shrink-0" />
+                  <span className="truncate">{t.pos.sellWithPrintLabel}</span>
+                  <span className="rounded bg-white/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white shrink-0">
+                    F9
+                  </span>
+                </button>
 
-              {/* Button 2: Sell without Print [F8] */}
-              <button
-                type="button"
-                title={t.pos.sellWithoutPrint}
-                disabled={cart.length === 0 || !activeCashSession || submittingSale || Boolean(unregisteredBarcode)}
-                onClick={() => executeSale(false, payableTotalCents, true)}
-                className="h-11 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#174A83] px-2.5 text-xs sm:text-[13px] font-bold text-white hover:bg-[#102D55] active:scale-[0.985] disabled:opacity-45 transition-all shadow-xs whitespace-nowrap cursor-pointer"
-              >
-                <Banknote className="h-4 w-4 shrink-0" />
-                <span className="truncate">{t.pos.sellWithoutPrintLabel}</span>
-                <span className="rounded bg-white/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white shrink-0">
-                  F8
-                </span>
-              </button>
+                {/* Button 2: Sell without Print [F8] — Secondary */}
+                <button
+                  type="button"
+                  title={t.pos.sellWithoutPrint}
+                  disabled={cart.length === 0 || !activeCashSession || submittingSale || Boolean(unregisteredBarcode)}
+                  onClick={() => executeSale(false, payableTotalCents, true)}
+                  className="flex-1 min-w-0 h-11 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#E6F2F0] border border-[#0F766E]/25 px-2.5 text-xs sm:text-[13px] font-semibold text-[#0F766E] hover:bg-[#D4E9E5] hover:border-[#0F766E]/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F766E] active:scale-[0.985] disabled:opacity-45 disabled:cursor-not-allowed dark:bg-teal-950/60 dark:border-teal-500/40 dark:text-teal-200 dark:hover:bg-teal-900/60 dark:hover:border-teal-400/50 transition-all whitespace-nowrap cursor-pointer"
+                >
+                  <Banknote className="h-4 w-4 shrink-0" />
+                  <span className="truncate">{t.pos.sellWithoutPrintLabel}</span>
+                  <span className="rounded bg-[#0F766E]/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#0F766E] dark:bg-teal-400/15 dark:text-teal-200 shrink-0">
+                    F8
+                  </span>
+                </button>
+              </div>
 
-              {/* Button 3: Annuler / Cancel [F4] */}
+              <span
+                aria-hidden="true"
+                className="h-7 w-px shrink-0 bg-slate-200 dark:bg-slate-700"
+              />
+
+              {/* Button 3: Annuler / Cancel [F4] — Destructive Secondary */}
               <button
                 type="button"
                 title={`${t.pos.cancelInvoice} [F4]`}
                 disabled={cart.length === 0 || Boolean(unregisteredBarcode)}
                 onClick={handleClearCart}
-                className="h-11 inline-flex items-center justify-center gap-1.5 rounded-xl bg-red-600 px-2.5 text-xs sm:text-[13px] font-bold text-white hover:bg-red-700 active:scale-[0.985] disabled:opacity-40 transition-all shadow-xs whitespace-nowrap cursor-pointer"
+                className="flex-[0.9] min-w-0 h-11 inline-flex items-center justify-center gap-1.5 rounded-xl bg-transparent border border-[#DC2626]/50 px-2.5 text-xs sm:text-[13px] font-semibold text-[#DC2626] hover:bg-[#FEF2F2] hover:border-[#DC2626] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#DC2626] active:scale-[0.985] disabled:opacity-40 disabled:cursor-not-allowed dark:border-red-400/50 dark:text-red-300 dark:hover:bg-red-950/40 dark:hover:border-red-400 transition-all whitespace-nowrap cursor-pointer"
               >
                 <Trash2 className="h-4 w-4 shrink-0" />
                 <span className="truncate">{t.pos.cancelInvoice}</span>
-                <span className="rounded bg-white/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white shrink-0">
+                <span className="rounded bg-[#DC2626]/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#DC2626] dark:bg-red-400/15 dark:text-red-300 shrink-0">
                   F4
                 </span>
               </button>

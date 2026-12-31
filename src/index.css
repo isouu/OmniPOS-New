@@ -730,6 +730,16 @@
   }
 }
 
+/* Thermal Receipt Typography: Cairo for text/Arabic, JetBrains Mono for numbers/codes */
+.receipt-paper {
+  font-family: var(--font-arabic);
+}
+
+.receipt-paper .font-mono {
+  font-family: 'JetBrains Mono', 'Cairo', ui-monospace, SFMono-Regular, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
 /* Thermal Receipt & Report Printing Rules */
 @media print {
   body {

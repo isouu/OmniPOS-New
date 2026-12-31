@@ -1510,7 +1510,7 @@ export const translations = {
       keypadTargetQty: 'الكمية',
       keypadSelectHint: 'اختر منتجاً من السلة لتغيير كميته أو اختر حقل الباركود',
       keypadScanDone: 'إدخال',
-      salesInvoice: 'فاتورة المبيعات',
+      salesInvoice: 'فاتورة البيع',
       productCol: 'المنتج',
       unitPriceShort: 'السعر',
       lineTotalShort: 'المجموع',
